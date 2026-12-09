@@ -1,0 +1,8 @@
+# Build artifacts
+/target/
+
+# Backup & editor files
+**/*.rs.bk
+*.swp
+*.swo
+.DS_Store
