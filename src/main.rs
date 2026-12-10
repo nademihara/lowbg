@@ -1,25 +1,80 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use image::ImageReader;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle};
-use wayland_protocols_wlr::layer_shell::v1::client::{
-    zwlr_layer_shell_v1, zwlr_layer_surface_v1,
-};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 struct SocketGuard(PathBuf);
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        remove_owned_socket(&self.0);
     }
+}
+
+fn socket_owned_by_current_user(path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    metadata.file_type().is_socket() && metadata.uid() == unsafe { libc::geteuid() }
+}
+
+fn remove_owned_socket(path: &Path) {
+    if socket_owned_by_current_user(path) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+struct FdGuard(libc::c_int);
+
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { libc::close(self.0) };
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BufferLayout {
+    byte_size: usize,
+    stride_i32: i32,
+    width_i32: i32,
+    height_i32: i32,
+    pool_size: i32,
+    damage_width: i32,
+    damage_height: i32,
+    byte_size_off_t: libc::off_t,
+}
+
+fn checked_buffer_layout(width: u32, height: u32) -> Option<BufferLayout> {
+    let width_usize = usize::try_from(width).ok()?;
+    let height_usize = usize::try_from(height).ok()?;
+    let stride = width_usize.checked_mul(4)?;
+    let byte_size = stride.checked_mul(height_usize)?;
+
+    Some(BufferLayout {
+        byte_size,
+        stride_i32: i32::try_from(stride).ok()?,
+        width_i32: i32::try_from(width).ok()?,
+        height_i32: i32::try_from(height).ok()?,
+        pool_size: i32::try_from(byte_size).ok()?,
+        damage_width: i32::try_from(width).ok()?,
+        damage_height: i32::try_from(height).ok()?,
+        byte_size_off_t: libc::off_t::try_from(byte_size).ok()?,
+    })
 }
 
 struct BgSurface {
@@ -38,6 +93,7 @@ impl Drop for BgSurface {
         }
         self.layer_surface.destroy();
         self.surface.destroy();
+        self.output.release();
     }
 }
 
@@ -110,62 +166,77 @@ impl App {
         height: u32,
         qh: &QueueHandle<Self>,
     ) -> bool {
-        let Some(shm) = &self.shm else { return false };
+        let Some(shm) = &self.shm else {
+            eprintln!("lowbg: wl_shm belum tersedia");
+            return false;
+        };
         if width == 0 || height == 0 {
+            eprintln!("lowbg: dimensi output tidak valid: {width}x{height}");
             return false;
         }
 
-        let Some(pixels_argb) = load_and_scale_cover(&self.image_path, width, height) else {
+        let Some(layout) = checked_buffer_layout(width, height) else {
+            eprintln!("lowbg: ukuran buffer output terlalu besar atau overflow: {width}x{height}");
             return false;
         };
 
-        let stride = (width as usize) * 4;
-        let byte_size = stride * (height as usize);
-
-        let fd = unsafe { libc::memfd_create(c"lowbg".as_ptr(), libc::MFD_CLOEXEC) };
-        if fd < 0 {
+        let Some(pixels_argb) = load_and_scale_cover(&self.image_path, width, height) else {
+            eprintln!(
+                "lowbg: gagal decode/scale image '{}'",
+                self.image_path.display()
+            );
+            return false;
+        };
+        if pixels_argb.len() != layout.byte_size / 4 {
+            eprintln!("lowbg: panjang pixel tidak sesuai ukuran buffer");
             return false;
         }
-        if unsafe { libc::ftruncate(fd, byte_size as libc::off_t) } < 0 {
-            unsafe { libc::close(fd) };
+
+        let raw_fd = unsafe { libc::memfd_create(c"lowbg".as_ptr(), libc::MFD_CLOEXEC) };
+        if raw_fd < 0 {
+            eprintln!("lowbg: memfd_create gagal");
+            return false;
+        }
+        let fd = FdGuard(raw_fd);
+        if unsafe { libc::ftruncate(fd.0, layout.byte_size_off_t) } < 0 {
+            eprintln!("lowbg: ftruncate gagal");
             return false;
         }
 
         let ptr = unsafe {
             libc::mmap(
                 ptr::null_mut(),
-                byte_size,
+                layout.byte_size,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
-                fd,
+                fd.0,
                 0,
             )
         };
         if ptr == libc::MAP_FAILED {
-            unsafe { libc::close(fd) };
+            eprintln!("lowbg: mmap gagal");
             return false;
         }
 
         unsafe {
             ptr::copy_nonoverlapping(pixels_argb.as_ptr(), ptr.cast::<u32>(), pixels_argb.len());
             // Lepas mapping klien segera agar RSS tetap di bawah ~1 MB
-            libc::munmap(ptr, byte_size);
+            libc::munmap(ptr, layout.byte_size);
         }
         drop(pixels_argb);
 
-        let borrowed_fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        let pool = shm.create_pool(borrowed_fd, byte_size as i32, qh, ());
+        let borrowed_fd = unsafe { BorrowedFd::borrow_raw(fd.0) };
+        let pool = shm.create_pool(borrowed_fd, layout.pool_size, qh, ());
         let buffer = pool.create_buffer(
             0,
-            width as i32,
-            height as i32,
-            stride as i32,
+            layout.width_i32,
+            layout.height_i32,
+            layout.stride_i32,
             wl_shm::Format::Argb8888,
             qh,
             (),
         );
         pool.destroy();
-        unsafe { libc::close(fd) };
 
         let bg = &mut self.backgrounds[idx];
         if let Some(old) = bg.buffer.replace(buffer) {
@@ -175,70 +246,214 @@ impl App {
         bg.height = height;
 
         bg.surface.attach(bg.buffer.as_ref(), 0, 0);
-        bg.surface.damage_buffer(0, 0, width as i32, height as i32);
+        bg.surface
+            .damage_buffer(0, 0, layout.damage_width, layout.damage_height);
         bg.surface.commit();
         true
     }
 
     fn reload_all(&mut self, new_path: PathBuf, qh: &QueueHandle<Self>) {
-        if fs::metadata(&new_path).is_err() {
+        if let Err(error) = fs::metadata(&new_path) {
+            eprintln!(
+                "lowbg: file tidak dapat diakses '{}': {error}",
+                new_path.display()
+            );
             return;
         }
+
         let prev_path = std::mem::replace(&mut self.image_path, new_path);
+        let mut rendered = Vec::new();
+
         for i in 0..self.backgrounds.len() {
             let w = self.backgrounds[i].width;
             let h = self.backgrounds[i].height;
-            if w > 0 && h > 0 && !self.render_background(i, w, h, qh) {
-                // Kembalikan path lama jika file baru gagal di-decode
-                self.image_path = prev_path;
-                return;
+            if w == 0 || h == 0 {
+                continue;
             }
+
+            if self.render_background(i, w, h, qh) {
+                rendered.push(i);
+                continue;
+            }
+
+            eprintln!("lowbg: reload dibatalkan; memulihkan wallpaper lama");
+            self.image_path = prev_path;
+
+            // Replacement dilakukan per output. Render ulang output yang sudah
+            // berhasil agar satu kegagalan tidak meninggalkan state tercampur.
+            for rendered_idx in rendered {
+                let w = self.backgrounds[rendered_idx].width;
+                let h = self.backgrounds[rendered_idx].height;
+                if !self.render_background(rendered_idx, w, h, qh) {
+                    eprintln!("lowbg: rollback output {rendered_idx} gagal");
+                }
+            }
+            return;
         }
     }
 }
 
 fn socket_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(dir).join("lowbg.sock")
-    } else {
-        PathBuf::from("/tmp/lowbg.sock")
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir).join("lowbg.sock");
+    }
+
+    PathBuf::from("/tmp/lowbg.sock")
+}
+
+const MAX_IPC_BYTES: usize = 4096;
+const IPC_READ_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_IPC_CLIENTS: usize = 32;
+
+fn read_ipc_message(mut stream: UnixStream, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    let mut payload = Vec::new();
+    let mut chunk = [0u8; 1024];
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        stream.set_read_timeout(Some(remaining)).ok()?;
+
+        let read_cap = (MAX_IPC_BYTES
+            .saturating_add(1)
+            .saturating_sub(payload.len()))
+        .min(chunk.len());
+        if read_cap == 0 {
+            return None;
+        }
+
+        match stream.read(&mut chunk[..read_cap]) {
+            Ok(0) => break,
+            Ok(n) => {
+                let new_len = payload.len().checked_add(n)?;
+                if new_len > MAX_IPC_BYTES {
+                    return None;
+                }
+                payload.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => return None,
+        }
+    }
+
+    if payload.is_empty() {
+        return None;
+    }
+    String::from_utf8(payload).ok()
+}
+
+fn peer_is_current_user(stream: &UnixStream) -> bool {
+    // Linux SO_PEERCRED: verify kernel-provided peer credentials rather than
+    // trusting anything in the payload. std::os::unix peer_cred is unstable.
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut credentials_len = match libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>()) {
+        Ok(len) => len,
+        Err(_) => return false,
+    };
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast::<libc::c_void>(),
+            &raw mut credentials_len,
+        )
+    };
+    result == 0 && credentials.uid == unsafe { libc::geteuid() }
+}
+
+fn accept_ipc_clients(
+    listener: &UnixListener,
+    ipc_tx: &mpsc::Sender<String>,
+    wake_writer: &Arc<UnixStream>,
+    active_clients: &Arc<AtomicUsize>,
+) {
+    while let Ok((stream, _)) = listener.accept() {
+        if !peer_is_current_user(&stream) {
+            continue;
+        }
+
+        if active_clients.fetch_add(1, Ordering::Relaxed) >= MAX_IPC_CLIENTS {
+            active_clients.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
+
+        let ipc_tx = ipc_tx.clone();
+        let wake_writer = Arc::clone(wake_writer);
+        let active_clients_for_thread = Arc::clone(active_clients);
+        let spawn_result = std::thread::Builder::new()
+            .name("lowbg-ipc".into())
+            .spawn(move || {
+                let message = read_ipc_message(stream, IPC_READ_TIMEOUT);
+                active_clients_for_thread.fetch_sub(1, Ordering::Relaxed);
+
+                if let Some(message) = message
+                    && !message.is_empty()
+                    && ipc_tx.send(message).is_ok()
+                {
+                    let mut shared_stream = wake_writer.as_ref();
+                    let _ = shared_stream.write_all(&[1]);
+                }
+            });
+        if let Err(error) = spawn_result {
+            active_clients.fetch_sub(1, Ordering::Relaxed);
+            eprintln!("lowbg: gagal membuat IPC reader thread: {error}");
+        }
     }
 }
 
-fn handle_ipc_clients(listener: &UnixListener, app: &mut App, qh: &QueueHandle<App>) {
-    let mut buf = [0u8; 4096];
-    while let Ok((mut stream, _)) = listener.accept() {
-        let mut total = 0usize;
-        while total < buf.len() {
-            match stream.read(&mut buf[total..]) {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
+fn drain_wake(reader: &UnixStream) {
+    let mut reader = reader;
+    let mut sink = [0u8; 256];
+    loop {
+        match reader.read(&mut sink) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
         }
-        if total > 0 {
-            if let Ok(raw_str) = std::str::from_utf8(&buf[..total]) {
-                let cmd = raw_str.trim();
-                if cmd == "quit" {
-                    app.running = false;
-                } else if !cmd.is_empty() {
-                    app.reload_all(PathBuf::from(cmd), qh);
-                }
-            }
+    }
+}
+
+fn dispatch_ipc_commands(
+    app: &mut App,
+    qh: &QueueHandle<App>,
+    ipc_rx: &mpsc::Receiver<String>,
+    wake_reader: &UnixStream,
+) {
+    drain_wake(wake_reader);
+
+    while let Ok(cmd) = ipc_rx.try_recv() {
+        if cmd == "quit" {
+            app.running = false;
+        } else {
+            app.reload_all(PathBuf::from(cmd), qh);
         }
     }
 }
 
 /// Decode gambar dan lakukan aspect-fill (cover) scaling dengan bilinear interpolation
 fn load_and_scale_cover(path: &Path, dst_w: u32, dst_h: u32) -> Option<Vec<u32>> {
-    let img = ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .decode()
-        .ok()?
-        .to_rgba8();
+    if dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    // Batas keras terhadap allocation/decompression bomb; sistem tetap perlu
+    // resource limit karena sebagian decoder memiliki biaya intermediate.
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+
+    let img = reader.decode().ok()?.to_rgba8();
 
     let (src_w, src_h) = img.dimensions();
     if src_w == 0 || src_h == 0 {
@@ -246,10 +461,12 @@ fn load_and_scale_cover(path: &Path, dst_w: u32, dst_h: u32) -> Option<Vec<u32>>
     }
 
     let raw = img.as_raw();
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let sw = src_w as usize;
-    let sh = src_h as usize;
+    let dw = usize::try_from(dst_w).ok()?;
+    let dh = usize::try_from(dst_h).ok()?;
+    let sw = usize::try_from(src_w).ok()?;
+    let sh = usize::try_from(src_h).ok()?;
+    let output_len = dw.checked_mul(dh)?;
+    output_len.checked_mul(4)?;
 
     let scale_x = (dst_w as f32) / (src_w as f32);
     let scale_y = (dst_h as f32) / (src_h as f32);
@@ -259,7 +476,9 @@ fn load_and_scale_cover(path: &Path, dst_w: u32, dst_h: u32) -> Option<Vec<u32>>
     let offset_y = ((src_h as f32) * scale - (dst_h as f32)) * 0.5;
     let inv_scale = 1.0 / scale;
 
-    let mut out = vec![0u32; dw * dh];
+    let mut out = Vec::new();
+    out.try_reserve_exact(output_len).ok()?;
+    out.resize(output_len, 0);
 
     for dy in 0..dh {
         let sy = ((dy as f32 + 0.5 + offset_y) * inv_scale - 0.5).clamp(0.0, (sh - 1) as f32);
@@ -320,7 +539,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global { name, interface, version } = event {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
             match interface.as_str() {
                 "wl_compositor" => {
                     state.compositor = Some(reg.bind(name, version.min(4), qh, ()));
@@ -353,18 +577,23 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
         qh: &QueueHandle<Self>,
     ) {
         match event {
-            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
                 proxy.ack_configure(serial);
                 if let Some(idx) = state
                     .backgrounds
                     .iter()
                     .position(|bg| bg.layer_surface == *proxy)
                 {
-                    if state.backgrounds[idx].width != width || state.backgrounds[idx].height != height {
-                        let had_buffer = state.backgrounds[idx].buffer.is_some();
-                        if !state.render_background(idx, width, height, qh) && !had_buffer {
-                            state.running = false;
-                        }
+                    let needs_render = state.backgrounds[idx].width != width
+                        || state.backgrounds[idx].height != height;
+                    if needs_render && !state.render_background(idx, width, height, qh) {
+                        // Hanya output ini yang gagal. Pertahankan wallpaper
+                        // lama jika ada dan tetap melayani output/klien lain.
+                        eprintln!("lowbg: render output {idx} gagal; wallpaper lama dipertahankan");
                     }
                 }
             }
@@ -380,25 +609,81 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
 }
 
 impl Dispatch<wl_buffer::WlBuffer, ()> for App {
-    fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        _: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 impl Dispatch<wl_compositor::WlCompositor, ()> for App {
-    fn event(_: &mut Self, _: &wl_compositor::WlCompositor, _: wl_compositor::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &wl_compositor::WlCompositor,
+        _: wl_compositor::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 impl Dispatch<wl_shm::WlShm, ()> for App {
-    fn event(_: &mut Self, _: &wl_shm::WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &wl_shm::WlShm,
+        _: wl_shm::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 impl Dispatch<wl_shm_pool::WlShmPool, ()> for App {
-    fn event(_: &mut Self, _: &wl_shm_pool::WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &wl_shm_pool::WlShmPool,
+        _: wl_shm_pool::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 impl Dispatch<wl_surface::WlSurface, ()> for App {
-    fn event(_: &mut Self, _: &wl_surface::WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &wl_surface::WlSurface,
+        _: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 impl Dispatch<zwlr_layer_shell_v1::ZwlrLayerShellV1, ()> for App {
-    fn event(_: &mut Self, _: &zwlr_layer_shell_v1::ZwlrLayerShellV1, _: zwlr_layer_shell_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &zwlr_layer_shell_v1::ZwlrLayerShellV1,
+        _: zwlr_layer_shell_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 impl Dispatch<wl_output::WlOutput, ()> for App {
-    fn event(_: &mut Self, _: &wl_output::WlOutput, _: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &wl_output::WlOutput,
+        _: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 fn main() {
@@ -412,7 +697,10 @@ fn main() {
     // Perintah khusus untuk menghentikan daemon secara bersih
     if arg == "quit" {
         if let Ok(mut stream) = UnixStream::connect(&sock_path) {
-            let _ = stream.write_all(b"quit");
+            if let Err(error) = stream.write_all(b"quit") {
+                eprintln!("Gagal mengirim quit: {error}");
+            }
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         }
         return;
     }
@@ -424,23 +712,78 @@ fn main() {
     };
 
     // Jika daemon sudah berjalan, kirim path baru lewat Unix socket lalu keluar
-    if let Ok(mut stream) = UnixStream::connect(&sock_path) {
-        if let Some(path_str) = image_path.to_str() {
-            let _ = stream.write_all(path_str.as_bytes());
+    match UnixStream::connect(&sock_path) {
+        Ok(mut stream) => {
+            match image_path.to_str() {
+                Some(path_str) => {
+                    if let Err(error) = stream.write_all(path_str.as_bytes()) {
+                        eprintln!("Gagal mengirim path wallpaper: {error}");
+                    }
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+                None => eprintln!("Path wallpaper bukan UTF-8 valid"),
+            }
+            return;
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::ConnectionRefused
+                && socket_owned_by_current_user(&sock_path) =>
+        {
+            // Hapus hanya socket inactive milik user ini; jangan menghapus
+            // regular file, symlink, socket milik user lain, atau socket aktif.
+            if let Err(error) = fs::remove_file(&sock_path) {
+                eprintln!("Gagal membersihkan stale socket: {error}");
+                return;
+            }
+        }
+        Err(error) => {
+            eprintln!("Gagal menghubungi daemon: {error}");
+            return;
+        }
+    }
+
+    let listener = match UnixListener::bind(&sock_path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!(
+                "Gagal membuat socket IPC '{}': {error}",
+                sock_path.display()
+            );
+            return;
+        }
+    };
+    if let Err(error) = listener.set_nonblocking(true) {
+        eprintln!("Gagal mengaktifkan nonblocking listener: {error}");
+        let _ = fs::remove_file(&sock_path); // Baru dibuat oleh instance ini.
         return;
     }
 
-    // Bersihkan sisa socket lama jika daemon sebelumnya terhenti paksa
-    let _ = fs::remove_file(&sock_path);
-    let Ok(listener) = UnixListener::bind(&sock_path) else {
-        eprintln!("Gagal membuat socket IPC: {}", sock_path.display());
+    let _sock_guard = SocketGuard(sock_path.clone());
+    if let Err(error) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
+        eprintln!("Gagal membatasi permission socket: {error}");
+        return;
+    }
+
+    let (wake_reader, wake_writer) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("Gagal membuat IPC wakeup channel: {error}");
+            return;
+        }
+    };
+    if wake_reader.set_nonblocking(true).is_err() || wake_writer.set_nonblocking(true).is_err() {
+        eprintln!("Gagal mengaktifkan nonblocking IPC wakeup channel");
+        return;
+    }
+    let wake_writer = Arc::new(wake_writer);
+    let (ipc_tx, ipc_rx) = mpsc::channel::<String>();
+    let active_clients = Arc::new(AtomicUsize::new(0));
+
+    let Ok(conn) = Connection::connect_to_env() else {
+        eprintln!("Gagal menghubungi Wayland compositor");
         return;
     };
-    let _ = listener.set_nonblocking(true);
-    let _sock_guard = SocketGuard(sock_path);
-
-    let Ok(conn) = Connection::connect_to_env() else { return };
     let display = conn.display();
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
@@ -471,9 +814,14 @@ fn main() {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: wake_reader.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
 
-            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 3, -1) };
             if ret > 0 {
                 if (pfds[0].revents & libc::POLLIN) != 0 {
                     let _ = guard.read();
@@ -481,11 +829,76 @@ fn main() {
                     drop(guard);
                 }
                 if (pfds[1].revents & libc::POLLIN) != 0 {
-                    handle_ipc_clients(&listener, &mut app, &qh);
+                    accept_ipc_clients(&listener, &ipc_tx, &wake_writer, &active_clients);
+                }
+                if (pfds[2].revents & libc::POLLIN) != 0 {
+                    dispatch_ipc_commands(&mut app, &qh, &ipc_rx, &wake_reader);
                 }
             } else {
                 drop(guard);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sent_message(payload: &[u8], shutdown_write: bool) -> Option<String> {
+        let (server, mut client) = UnixStream::pair().ok()?;
+        client.write_all(payload).ok()?;
+        if shutdown_write {
+            client.shutdown(std::net::Shutdown::Write).ok()?;
+        }
+        read_ipc_message(server, Duration::from_millis(100))
+    }
+
+    #[test]
+    fn ipc_requires_clean_complete_utf8_message_before_eof_or_limit() {
+        assert_eq!(sent_message(b"quit", true).as_deref(), Some("quit"));
+        assert_eq!(
+            sent_message(b" /tmp/a b \n", true).as_deref(),
+            Some(" /tmp/a b \n")
+        );
+        assert_eq!(sent_message(b"", true), None);
+        assert_eq!(sent_message(b"/tmp/private", false), None);
+        assert_eq!(sent_message(b"\xff\xfe", true), None);
+        assert_eq!(sent_message(&[b'x'; MAX_IPC_BYTES + 1], true), None);
+    }
+
+    #[test]
+    fn ipc_slow_drip_cannot_extend_total_deadline() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..10 {
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let started = Instant::now();
+        assert_eq!(read_ipc_message(server, Duration::from_millis(35)), None);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn checked_buffer_layout_rejects_overflow_and_truncation() {
+        let one = checked_buffer_layout(1, 1).unwrap();
+        assert_eq!(one.byte_size, 4);
+        assert_eq!(one.stride_i32, 4);
+        assert_eq!(one.width_i32, 1);
+        assert_eq!(one.height_i32, 1);
+        assert_eq!(one.pool_size, 4);
+        assert_eq!(one.damage_width, 1);
+        assert_eq!(one.damage_height, 1);
+
+        assert_eq!(checked_buffer_layout(u32::MAX, u32::MAX), None);
+        assert_eq!(checked_buffer_layout(u32::MAX, 1), None);
+        assert_eq!(checked_buffer_layout(u32::MAX, u32::MAX - 1), None);
+        assert_eq!(checked_buffer_layout(i32::MAX as u32 + 1, 1), None);
+        assert_eq!(checked_buffer_layout(1, i32::MAX as u32 + 1), None);
     }
 }
