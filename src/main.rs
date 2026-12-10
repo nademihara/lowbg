@@ -1,19 +1,19 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use image::ImageReader;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 struct SocketGuard(PathBuf);
@@ -82,6 +82,8 @@ struct BgSurface {
     surface: wl_surface::WlSurface,
     layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
     buffer: Option<wl_buffer::WlBuffer>,
+    output_width: u32,
+    output_height: u32,
     width: u32,
     height: u32,
 }
@@ -93,7 +95,9 @@ impl Drop for BgSurface {
         }
         self.layer_surface.destroy();
         self.surface.destroy();
-        self.output.release();
+        if self.output.version() >= 3 {
+            self.output.release();
+        }
     }
 }
 
@@ -147,6 +151,8 @@ impl App {
             surface,
             layer_surface,
             buffer: None,
+            output_width: 0,
+            output_height: 0,
             width: 0,
             height: 0,
         });
@@ -220,7 +226,7 @@ impl App {
 
         unsafe {
             ptr::copy_nonoverlapping(pixels_argb.as_ptr(), ptr.cast::<u32>(), pixels_argb.len());
-            // Lepas mapping klien segera agar RSS tetap di bawah ~1 MB
+            // Lepas mapping klien segera setelah salin piksel ke memfd.
             libc::munmap(ptr, layout.byte_size);
         }
         drop(pixels_argb);
@@ -261,12 +267,17 @@ impl App {
             return;
         }
 
+        let renderable_count = self
+            .backgrounds
+            .iter()
+            .filter(|bg| bg.output_width > 0 && bg.output_height > 0)
+            .count();
         let prev_path = std::mem::replace(&mut self.image_path, new_path);
         let mut rendered = Vec::new();
 
         for i in 0..self.backgrounds.len() {
-            let w = self.backgrounds[i].width;
-            let h = self.backgrounds[i].height;
+            let w = self.backgrounds[i].output_width;
+            let h = self.backgrounds[i].output_height;
             if w == 0 || h == 0 {
                 continue;
             }
@@ -282,13 +293,17 @@ impl App {
             // Replacement dilakukan per output. Render ulang output yang sudah
             // berhasil agar satu kegagalan tidak meninggalkan state tercampur.
             for rendered_idx in rendered {
-                let w = self.backgrounds[rendered_idx].width;
-                let h = self.backgrounds[rendered_idx].height;
+                let w = self.backgrounds[rendered_idx].output_width;
+                let h = self.backgrounds[rendered_idx].output_height;
                 if !self.render_background(rendered_idx, w, h, qh) {
                     eprintln!("lowbg: rollback output {rendered_idx} gagal");
                 }
             }
             return;
+        }
+
+        if rendered.len() == renderable_count && !rendered.is_empty() {
+            remember_image_path(&self.image_path);
         }
     }
 }
@@ -303,52 +318,189 @@ fn socket_path() -> PathBuf {
     PathBuf::from("/tmp/lowbg.sock")
 }
 
+const MAX_SAVED_PATH_BYTES: usize = 4096;
+
+fn wallpaper_state_path() -> Option<PathBuf> {
+    let config_home = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(dir) if !dir.is_empty() => {
+            let dir = PathBuf::from(dir);
+            if !dir.is_absolute() {
+                return None;
+            }
+            dir
+        }
+        _ => {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            if !home.is_absolute() {
+                return None;
+            }
+            home.join(".config")
+        }
+    };
+
+    Some(config_home.join("lowbg").join("wallpaper"))
+}
+
+fn saved_image_path_from(state_path: &Path) -> Option<PathBuf> {
+    let mut payload = Vec::new();
+    let mut reader = fs::File::open(state_path)
+        .ok()?
+        .take(u64::try_from(MAX_SAVED_PATH_BYTES + 1).ok()?);
+    reader.read_to_end(&mut payload).ok()?;
+
+    if payload.is_empty() || payload.len() > MAX_SAVED_PATH_BYTES || payload.contains(&0) {
+        return None;
+    }
+
+    let image_path = PathBuf::from(OsString::from_vec(payload));
+    if !image_path.is_absolute() {
+        return None;
+    }
+    Some(image_path)
+}
+
+fn saved_image_path() -> Option<PathBuf> {
+    saved_image_path_from(&wallpaper_state_path()?)
+}
+
+type PersistError = (&'static str, Option<std::io::Error>);
+
+fn persist_image_path_to(image_path: &Path, state_path: &Path) -> Result<(), PersistError> {
+    let image_path = fs::canonicalize(image_path).unwrap_or_else(|_| image_path.to_path_buf());
+    let payload = image_path.as_os_str().as_bytes();
+    if payload.is_empty()
+        || payload.len() > MAX_SAVED_PATH_BYTES
+        || payload.contains(&0)
+        || !image_path.is_absolute()
+    {
+        return Err(("path wallpaper tidak valid untuk disimpan", None));
+    }
+
+    let parent = state_path
+        .parent()
+        .ok_or(("directory konfigurasi tidak valid", None))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| ("gagal membuat directory konfigurasi", Some(error)))?;
+
+    let temp_path = parent.join(format!(".wallpaper.tmp.{}", std::process::id()));
+    let mut created_temp = false;
+    let write_result = (|| -> Result<(), PersistError> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path)
+            .map_err(|error| ("gagal membuat temporary file", Some(error)))?;
+        created_temp = true;
+        let _ = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600));
+        file.write_all(payload)
+            .map_err(|error| ("gagal menulis pilihan wallpaper", Some(error)))?;
+        drop(file);
+        fs::rename(&temp_path, state_path)
+            .map_err(|error| ("gagal mengganti pilihan wallpaper", Some(error)))?;
+        created_temp = false;
+        Ok(())
+    })();
+
+    if write_result.is_err() && created_temp {
+        let _ = fs::remove_file(&temp_path); // Hanya temporary file milik attempt ini.
+    }
+    write_result
+}
+
+fn persist_image_path(image_path: &Path) -> Result<(), PersistError> {
+    let state_path = wallpaper_state_path().ok_or((
+        "XDG_CONFIG_HOME/HOME tidak valid; pilihan wallpaper tidak dapat disimpan",
+        None,
+    ))?;
+    persist_image_path_to(image_path, &state_path)
+}
+
+fn remember_image_path(image_path: &Path) {
+    match persist_image_path(image_path) {
+        Ok(()) => {}
+        Err((msg, Some(error))) => eprintln!("lowbg: {msg}: {error}"),
+        Err((msg, None)) => eprintln!("lowbg: {msg}"),
+    }
+}
+
 const MAX_IPC_BYTES: usize = 4096;
 const IPC_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_IPC_CLIENTS: usize = 32;
 
-fn read_ipc_message(mut stream: UnixStream, timeout: Duration) -> Option<String> {
-    let deadline = Instant::now() + timeout;
-    let mut payload = Vec::new();
-    let mut chunk = [0u8; 1024];
+struct IpcClient {
+    stream: UnixStream,
+    deadline: Instant,
+    payload: Vec<u8>,
+}
 
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
+enum ClientReadStatus {
+    Pending,
+    Complete(String),
+    ClosedInvalid,
+}
+
+impl IpcClient {
+    fn new(stream: UnixStream, timeout: Duration) -> Option<Self> {
+        stream.set_nonblocking(true).ok()?;
+        Some(Self {
+            stream,
+            deadline: Instant::now() + timeout,
+            payload: Vec::new(),
+        })
+    }
+
+    fn poll_read(&mut self, now: Instant) -> ClientReadStatus {
+        if now >= self.deadline {
+            return ClientReadStatus::ClosedInvalid;
         }
-        stream.set_read_timeout(Some(remaining)).ok()?;
 
-        let read_cap = (MAX_IPC_BYTES
-            .saturating_add(1)
-            .saturating_sub(payload.len()))
-        .min(chunk.len());
-        if read_cap == 0 {
-            return None;
-        }
-
-        match stream.read(&mut chunk[..read_cap]) {
-            Ok(0) => break,
-            Ok(n) => {
-                let new_len = payload.len().checked_add(n)?;
-                if new_len > MAX_IPC_BYTES {
-                    return None;
-                }
-                payload.extend_from_slice(&chunk[..n]);
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read_cap = MAX_IPC_BYTES
+                .saturating_add(1)
+                .saturating_sub(self.payload.len())
+                .min(chunk.len());
+            if read_cap == 0 {
+                return ClientReadStatus::ClosedInvalid;
             }
-            Err(_) => return None,
+
+            match self.stream.read(&mut chunk[..read_cap]) {
+                Ok(0) => {
+                    if self.payload.is_empty() {
+                        return ClientReadStatus::ClosedInvalid;
+                    }
+                    let payload = std::mem::take(&mut self.payload);
+                    return match String::from_utf8(payload) {
+                        Ok(msg) => ClientReadStatus::Complete(msg),
+                        Err(_) => ClientReadStatus::ClosedInvalid,
+                    };
+                }
+                Ok(n) => {
+                    let Some(new_len) = self.payload.len().checked_add(n) else {
+                        return ClientReadStatus::ClosedInvalid;
+                    };
+                    if new_len > MAX_IPC_BYTES {
+                        return ClientReadStatus::ClosedInvalid;
+                    }
+                    self.payload.extend_from_slice(&chunk[..n]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return if Instant::now() >= self.deadline {
+                        ClientReadStatus::ClosedInvalid
+                    } else {
+                        ClientReadStatus::Pending
+                    };
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return ClientReadStatus::ClosedInvalid,
+            }
         }
     }
-
-    if payload.is_empty() {
-        return None;
-    }
-    String::from_utf8(payload).ok()
 }
 
 fn peer_is_current_user(stream: &UnixStream) -> bool {
-    // Linux SO_PEERCRED: verify kernel-provided peer credentials rather than
-    // trusting anything in the payload. std::os::unix peer_cred is unstable.
+    // Linux SO_PEERCRED: verifikasi UID peer dari kernel daripada mempercayai payload.
     let mut credentials = libc::ucred {
         pid: 0,
         uid: 0,
@@ -370,72 +522,13 @@ fn peer_is_current_user(stream: &UnixStream) -> bool {
     result == 0 && credentials.uid == unsafe { libc::geteuid() }
 }
 
-fn accept_ipc_clients(
-    listener: &UnixListener,
-    ipc_tx: &mpsc::Sender<String>,
-    wake_writer: &Arc<UnixStream>,
-    active_clients: &Arc<AtomicUsize>,
-) {
+fn accept_ipc_clients(listener: &UnixListener, clients: &mut Vec<IpcClient>) {
     while let Ok((stream, _)) = listener.accept() {
-        if !peer_is_current_user(&stream) {
+        if !peer_is_current_user(&stream) || clients.len() >= MAX_IPC_CLIENTS {
             continue;
         }
-
-        if active_clients.fetch_add(1, Ordering::Relaxed) >= MAX_IPC_CLIENTS {
-            active_clients.fetch_sub(1, Ordering::Relaxed);
-            continue;
-        }
-
-        let ipc_tx = ipc_tx.clone();
-        let wake_writer = Arc::clone(wake_writer);
-        let active_clients_for_thread = Arc::clone(active_clients);
-        let spawn_result = std::thread::Builder::new()
-            .name("lowbg-ipc".into())
-            .spawn(move || {
-                let message = read_ipc_message(stream, IPC_READ_TIMEOUT);
-                active_clients_for_thread.fetch_sub(1, Ordering::Relaxed);
-
-                if let Some(message) = message
-                    && !message.is_empty()
-                    && ipc_tx.send(message).is_ok()
-                {
-                    let mut shared_stream = wake_writer.as_ref();
-                    let _ = shared_stream.write_all(&[1]);
-                }
-            });
-        if let Err(error) = spawn_result {
-            active_clients.fetch_sub(1, Ordering::Relaxed);
-            eprintln!("lowbg: gagal membuat IPC reader thread: {error}");
-        }
-    }
-}
-
-fn drain_wake(reader: &UnixStream) {
-    let mut reader = reader;
-    let mut sink = [0u8; 256];
-    loop {
-        match reader.read(&mut sink) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(_) => break,
-        }
-    }
-}
-
-fn dispatch_ipc_commands(
-    app: &mut App,
-    qh: &QueueHandle<App>,
-    ipc_rx: &mpsc::Receiver<String>,
-    wake_reader: &UnixStream,
-) {
-    drain_wake(wake_reader);
-
-    while let Ok(cmd) = ipc_rx.try_recv() {
-        if cmd == "quit" {
-            app.running = false;
-        } else {
-            app.reload_all(PathBuf::from(cmd), qh);
+        if let Some(client) = IpcClient::new(stream, IPC_READ_TIMEOUT) {
+            clients.push(client);
         }
     }
 }
@@ -588,12 +681,23 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
                     .iter()
                     .position(|bg| bg.layer_surface == *proxy)
                 {
-                    let needs_render = state.backgrounds[idx].width != width
-                        || state.backgrounds[idx].height != height;
-                    if needs_render && !state.render_background(idx, width, height, qh) {
-                        // Hanya output ini yang gagal. Pertahankan wallpaper
-                        // lama jika ada dan tetap melayani output/klien lain.
-                        eprintln!("lowbg: render output {idx} gagal; wallpaper lama dipertahankan");
+                    let bg = &state.backgrounds[idx];
+                    let needs_render = bg.output_width != width
+                        || bg.output_height != height
+                        || bg.width != width
+                        || bg.height != height;
+                    state.backgrounds[idx].output_width = width;
+                    state.backgrounds[idx].output_height = height;
+                    if needs_render {
+                        if state.render_background(idx, width, height, qh) {
+                            remember_image_path(&state.image_path);
+                        } else {
+                            // Hanya output ini yang gagal. Pertahankan wallpaper
+                            // lama jika ada dan tetap melayani output/klien lain.
+                            eprintln!(
+                                "lowbg: render output {idx} gagal; wallpaper lama dipertahankan"
+                            );
+                        }
                     }
                 }
             }
@@ -687,27 +791,49 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
 }
 
 fn main() {
-    let Some(arg) = std::env::args_os().nth(1) else {
-        eprintln!("Penggunaan: lowbg /path/ke/wallpaper.(png|jpg|webp) | quit");
-        return;
-    };
-
+    let requested_image = std::env::args_os().nth(1);
     let sock_path = socket_path();
 
     // Perintah khusus untuk menghentikan daemon secara bersih
-    if arg == "quit" {
+    if let Some(arg) = &requested_image
+        && arg == "quit"
+    {
         if let Ok(mut stream) = UnixStream::connect(&sock_path) {
             if let Err(error) = stream.write_all(b"quit") {
                 eprintln!("Gagal mengirim quit: {error}");
             }
-            let _ = stream.shutdown(std::net::Shutdown::Write);
+            if let Err(error) = stream.shutdown(std::net::Shutdown::Write) {
+                eprintln!("Gagal shutdown quit stream: {error}");
+            }
         }
         return;
     }
 
+    // `lowbg` tanpa argumen memulihkan pilihan terakhir jika daemon belum
+    // berjalan. Jika daemon aktif, tidak perlu membaca konfigurasi persistent.
+    if requested_image.is_none() && UnixStream::connect(&sock_path).is_ok() {
+        return;
+    }
+
+    let image_source = match requested_image {
+        Some(image_source) => image_source,
+        None => match saved_image_path() {
+            Some(image_path) => image_path.into_os_string(),
+            None => {
+                eprintln!(
+                    "Penggunaan:\n  lowbg                     pulihkan wallpaper terakhir\n  lowbg /path/ke/wallpaper pilih + simpan wallpaper\n  lowbg quit                hentikan daemon"
+                );
+                return;
+            }
+        },
+    };
+
     // Resolve path absolut agar path relatif (mis. ./wall.jpg) tetap valid di daemon
-    let Ok(image_path) = fs::canonicalize(&arg) else {
-        eprintln!("File tidak ditemukan: {}", Path::new(&arg).display());
+    let Ok(image_path) = fs::canonicalize(&image_source) else {
+        eprintln!(
+            "File tidak ditemukan: {}",
+            Path::new(&image_source).display()
+        );
         return;
     };
 
@@ -765,21 +891,6 @@ fn main() {
         return;
     }
 
-    let (wake_reader, wake_writer) = match UnixStream::pair() {
-        Ok(pair) => pair,
-        Err(error) => {
-            eprintln!("Gagal membuat IPC wakeup channel: {error}");
-            return;
-        }
-    };
-    if wake_reader.set_nonblocking(true).is_err() || wake_writer.set_nonblocking(true).is_err() {
-        eprintln!("Gagal mengaktifkan nonblocking IPC wakeup channel");
-        return;
-    }
-    let wake_writer = Arc::new(wake_writer);
-    let (ipc_tx, ipc_rx) = mpsc::channel::<String>();
-    let active_clients = Arc::new(AtomicUsize::new(0));
-
     let Ok(conn) = Connection::connect_to_env() else {
         eprintln!("Gagal menghubungi Wayland compositor");
         return;
@@ -794,6 +905,8 @@ fn main() {
         return;
     }
 
+    let mut ipc_clients: Vec<IpcClient> = Vec::new();
+
     while app.running {
         if queue.dispatch_pending(&mut app).is_err() {
             break;
@@ -803,39 +916,84 @@ fn main() {
         }
 
         if let Some(guard) = queue.prepare_read() {
-            let mut pfds = [
-                libc::pollfd {
-                    fd: guard.connection_fd().as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: listener.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: wake_reader.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
+            let mut pfds = [libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }; 2 + MAX_IPC_CLIENTS];
 
-            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 3, -1) };
-            if ret > 0 {
-                if (pfds[0].revents & libc::POLLIN) != 0 {
-                    let _ = guard.read();
-                } else {
-                    drop(guard);
-                }
-                if (pfds[1].revents & libc::POLLIN) != 0 {
-                    accept_ipc_clients(&listener, &ipc_tx, &wake_writer, &active_clients);
-                }
-                if (pfds[2].revents & libc::POLLIN) != 0 {
-                    dispatch_ipc_commands(&mut app, &qh, &ipc_rx, &wake_reader);
-                }
+            pfds[0] = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            pfds[1] = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+
+            let active_len = ipc_clients.len().min(MAX_IPC_CLIENTS);
+            for (i, client) in ipc_clients.iter().take(active_len).enumerate() {
+                pfds[2 + i] = libc::pollfd {
+                    fd: client.stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+            }
+
+            let now = Instant::now();
+            let timeout_ms = if active_len == 0 {
+                -1
+            } else {
+                let min_rem = ipc_clients
+                    .iter()
+                    .take(active_len)
+                    .map(|client| client.deadline.saturating_duration_since(now))
+                    .min()
+                    .unwrap_or(Duration::ZERO);
+                i32::try_from(min_rem.as_millis()).unwrap_or(i32::MAX)
+            };
+
+            let nfds = libc::nfds_t::try_from(2 + active_len).unwrap_or(2);
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+            if ret > 0 && (pfds[0].revents & libc::POLLIN) != 0 {
+                let _ = guard.read();
             } else {
                 drop(guard);
+            }
+
+            if ret >= 0 {
+                let now = Instant::now();
+                let mut i = active_len;
+                while i > 0 {
+                    i -= 1;
+                    let revents = pfds[2 + i].revents;
+                    let ready_or_hup =
+                        (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
+                    if ready_or_hup {
+                        match ipc_clients[i].poll_read(now) {
+                            ClientReadStatus::Pending => {}
+                            ClientReadStatus::Complete(cmd) => {
+                                ipc_clients.swap_remove(i);
+                                if cmd == "quit" {
+                                    app.running = false;
+                                } else {
+                                    app.reload_all(PathBuf::from(cmd), &qh);
+                                }
+                            }
+                            ClientReadStatus::ClosedInvalid => {
+                                ipc_clients.swap_remove(i);
+                            }
+                        }
+                    } else if now >= ipc_clients[i].deadline {
+                        ipc_clients.swap_remove(i);
+                    }
+                }
+
+                if (pfds[1].revents & libc::POLLIN) != 0 {
+                    accept_ipc_clients(&listener, &mut ipc_clients);
+                }
             }
         }
     }
@@ -844,6 +1002,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_ipc_message(stream: UnixStream, timeout: Duration) -> Option<String> {
+        let mut client = IpcClient::new(stream, timeout)?;
+        loop {
+            let now = Instant::now();
+            if now >= client.deadline {
+                return None;
+            }
+            let remaining = client.deadline.saturating_duration_since(now);
+            let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+            let mut pfd = libc::pollfd {
+                fd: client.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if ret <= 0 {
+                return None;
+            }
+            match client.poll_read(Instant::now()) {
+                ClientReadStatus::Pending => {}
+                ClientReadStatus::Complete(msg) => return Some(msg),
+                ClientReadStatus::ClosedInvalid => return None,
+            }
+        }
+    }
 
     fn sent_message(payload: &[u8], shutdown_write: bool) -> Option<String> {
         let (server, mut client) = UnixStream::pair().ok()?;
@@ -900,5 +1084,29 @@ mod tests {
         assert_eq!(checked_buffer_layout(u32::MAX, u32::MAX - 1), None);
         assert_eq!(checked_buffer_layout(i32::MAX as u32 + 1, 1), None);
         assert_eq!(checked_buffer_layout(1, i32::MAX as u32 + 1), None);
+    }
+
+    #[test]
+    fn persistence_roundtrip_and_validation() {
+        let base = std::env::temp_dir().join(format!("lowbg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let state_file = base.join("lowbg").join("wallpaper");
+        let target_img = base.join("wall.png");
+        fs::write(&target_img, b"dummy").unwrap();
+
+        assert!(persist_image_path_to(Path::new(""), &state_file).is_err());
+        assert!(persist_image_path_to(Path::new("relative/path.png"), &state_file).is_err());
+        assert!(persist_image_path_to(Path::new("/tmp/bad\0name.png"), &state_file).is_err());
+
+        persist_image_path_to(&target_img, &state_file).unwrap();
+        let meta = fs::metadata(&state_file).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let restored = saved_image_path_from(&state_file).unwrap();
+        assert_eq!(restored, fs::canonicalize(&target_img).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
