@@ -5,10 +5,10 @@ A simplified background/wallpaper displayer for Wayland compositors that support
 ## Usage
 
 ```sh
-lowbg /path/ke/wallpaper.png   # pilih + simpan wallpaper
-lowbg /path/ke/wallpaper.jpg   # ganti + simpan wallpaper
-lowbg                          # pulihkan wallpaper terakhir
-lowbg quit                     # hentikan daemon
+lowbg /path/ke/wallpaper.png   # select + apply wallpaper
+lowbg /path/ke/wallpaper.jpg   # change + apply wallpaper
+lowbg                          # recovery the latest wallpaper
+lowbg quit                     # stop the daemon
 ```
 
 Image paths are canonicalized. A successful rendering saves only the absolute image path, not image data. Replacement requires rendering to succeed; an invalid image does not replace the last saved valid path.
